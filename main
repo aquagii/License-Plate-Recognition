@@ -1,0 +1,208 @@
+import os
+import numpy as np
+import torch
+import cv2 as cv
+from PIL import Image, ImageFont
+from torch.autograd import Variable
+import warnings
+
+warnings.filterwarnings("ignore")
+torch.set_warn_always(False)
+
+# ==================== 模型依赖导入 ====================
+from model.LPRNet import build_lprnet
+from data.load_data import CHARS
+
+# ==================== 全局配置 ====================
+YOLO_PATH = r'C:\Users\HZY\Desktop\yolov5-master2'
+YOLO_WEIGHT = 'best.pt'
+
+LPR_WEIGHT = "weights/Final_LPRNet_model.pth"
+
+FONT_PATH = r"C:\Windows\simsun.ttc"
+
+IMAGE_PATH = "test_im_video/1.jpg"
+IMAGE_DIR = "test_im_video"
+VIDEO_PATH = "test_im_video/car_test.mp4"
+
+SAVE_DIR = "output/"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+
+# ==================== 工具函数 ====================
+def draw_chinese(img, xy, text, fill, font):
+    if isinstance(img, np.ndarray):
+        img = Image.fromarray(img)
+    from PIL import ImageDraw
+    draw = ImageDraw.Draw(img)
+    draw.text(xy=xy, text=text, fill=fill, font=font)
+    return np.array(img, dtype=np.uint8)
+
+
+def transform(img):
+    img = img.astype('float32')
+    img -= 127.5
+    img *= 0.0078125
+    img = np.transpose(img, (2, 0, 1))
+    return img
+
+
+def car_recognition(lprnet, image):
+    img_size = [94, 24]
+    h, w, _ = image.shape
+    if h != img_size[1] or w != img_size[0]:
+        image = cv.resize(image, img_size)
+    image = transform(image)
+    image = torch.from_numpy(image)
+    image = torch.reshape(image, (1, image.shape[0], image.shape[1], image.shape[2]))
+    image = Variable(image.cuda())
+
+    with torch.no_grad():
+        prebs = lprnet(image)
+
+    prebs = prebs.cpu().detach().numpy()
+    preb_labels = []
+    for i in range(prebs.shape[0]):
+        preb = prebs[i, :, :]
+        preb_label = [np.argmax(preb[:, j]) for j in range(preb.shape[1])]
+
+        no_repeat = []
+        pre_c = preb_label[0]
+        if pre_c != len(CHARS) - 1:
+            no_repeat.append(pre_c)
+
+        for c in preb_label:
+            if pre_c == c or c == len(CHARS) - 1:
+                if c == len(CHARS) - 1:
+                    pre_c = c
+                continue
+            no_repeat.append(c)
+            pre_c = c
+        preb_labels.append(no_repeat)
+
+    text = []
+    for label in preb_labels:
+        lb = ""
+        for idx in label:
+            lb += CHARS[idx]
+        text.append(lb)
+    return text
+
+
+# ==================== 模型加载 ====================
+def load_models():
+    yolo = torch.hub.load(YOLO_PATH, 'custom', path=YOLO_WEIGHT, source='local')
+    yolo.conf = 0.35
+
+    lprnet = build_lprnet(lpr_max_len=8, phase=False, class_num=len(CHARS), dropout_rate=0)
+    device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+    lprnet.to(device)
+    lprnet.load_state_dict(torch.load(LPR_WEIGHT, map_location=device))
+    lprnet.eval()
+
+    font = ImageFont.truetype(FONT_PATH, 25)
+    return yolo, lprnet, font
+
+
+# ==================== 单张图片识别（和截图完全一致） ====================
+def detect_single_image(yolo, lprnet, font, img_path, save=True):
+    img = cv.imread(img_path)
+    if img is None:
+        print("图片读取失败")
+        return
+
+    results = yolo(img)
+    for det in results.xyxy[0]:
+        x1, y1, x2, y2, conf, cls = det.cpu().numpy()
+        x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+        conf = float(conf) * 100
+        crop = img[y1:y2, x1:x2]
+        if crop.size == 0: continue
+
+        text = car_recognition(lprnet, crop)
+        text = text[0] if text else "未知"
+        print(f"识别结果：{text}  置信度：{conf:.2f}%")
+
+        # 1. 画红色车牌框（和截图一样的红框）
+        cv.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2, cv.LINE_AA)
+
+        # 2. 文字显示在框上方，格式：车牌号 置信度%，文字为黑色
+        display_text = f"{text}{conf:.2f}%"
+        # 防止文字超出画面顶部
+        text_y = y1 - 20
+        if text_y < 10:
+            text_y = y2 + 30
+
+        img = draw_chinese(img, (x1, text_y), display_text, (0, 0, 0), font)
+
+    # 窗口标题改为和截图一样的 "1"
+    cv.imshow("1", img)
+    if save:
+        cv.imwrite(os.path.join(SAVE_DIR, "single_result.jpg"), img)
+    cv.waitKey(0)
+    cv.destroyAllWindows()
+
+
+# ==================== 批量图片识别 ====================
+def detect_batch_images(yolo, lprnet, font, img_dir):
+    img_list = [f for f in os.listdir(img_dir) if f.endswith(('jpg', 'png', 'jpeg'))]
+    for name in img_list:
+        path = os.path.join(img_dir, name)
+        img = cv.imread(path)
+        if img is None: continue
+
+        results = yolo(img)
+        for det in results.xyxy[0]:
+            x1, y1, x2, y2, conf, _ = det.cpu().numpy()
+            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+            crop = img[y1:y2, x1:x2]
+            if crop.size == 0: continue
+            text = car_recognition(lprnet, crop)
+            text = text[0] if text else "未知"
+            print(f"{name} -> {text}")
+            cv.rectangle(img, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            display_text = f"{text}{conf:.2f}%"
+            img = draw_chinese(img, (x1, y1 - 20), display_text, (0, 0, 0), font)
+
+        cv.imwrite(os.path.join(SAVE_DIR, name), img)
+    print("批量识别完成，已保存到 output 文件夹")
+
+
+# ==================== 视频实时识别 ====================
+def detect_video(yolo, lprnet, font, video_path):
+    cap = cv.VideoCapture(video_path)
+    if not cap.isOpened():
+        print("视频打开失败")
+        return
+
+    print("视频识别中，按 Q 退出")
+    while True:
+        ret, frame = cap.read()
+        if not ret: break
+        results = yolo(frame)
+        for det in results.xyxy[0]:
+            x1, y1, x2, y2, conf, _ = det.cpu().numpy()
+            x1, y1, x2, y2 = int(x1), int(y1), int(x2), int(y2)
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0: continue
+            text = car_recognition(lprnet, crop)
+            text = text[0] if text else "未知"
+            cv.rectangle(frame, (x1, y1), (x2, y2), (0, 0, 255), 2)
+            display_text = f"{text}{conf:.2f}%"
+            frame = draw_chinese(frame, (x1, y1 - 20), display_text, (0, 0, 0), font)
+
+        cv.imshow("Video License Plate", frame)
+        if cv.waitKey(1) & 0xFF == ord('q'):
+            break
+    cap.release()
+    cv.destroyAllWindows()
+
+
+# ==================== 主函数 ====================
+if __name__ == "__main__":
+    yolo, lprnet, font = load_models()
+
+    # 运行单张图片识别（和截图效果完全一致）
+    #detect_single_image(yolo, lprnet, font, IMAGE_PATH)
+    detect_batch_images(yolo, lprnet, font, IMAGE_DIR)
+    # detect_video(yolo, lprnet, font, VIDEO_PATH)
